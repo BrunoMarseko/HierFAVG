@@ -1,5 +1,6 @@
 """Loopback TCP RPC: one process per client and edge, cloud in parent."""
 import argparse, csv, io, multiprocessing as mp, socket, struct, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import torch
 from torch.utils.data import Subset
@@ -36,6 +37,13 @@ def rpc(address,request,timeout,delay=0):
     return response,sent+received
 
 
+def rpc_all(addresses,request,timeout,delay=0):
+    """Call every address concurrently; replies keep the order of addresses."""
+    with ThreadPoolExecutor(max_workers=len(addresses)) as pool:
+        futures=[pool.submit(rpc,addr,request,timeout,delay) for addr in addresses]
+        return [f.result() for f in futures]
+
+
 def worker(kind,index,args,children,ready):
     torch.set_num_threads(1)
     if kind=='client':
@@ -57,8 +65,7 @@ def worker(kind,index,args,children,ready):
                     else:
                         for k in range(args.edge_steps):
                             replies=[]
-                            for addr in children:
-                                result,n=rpc(addr,{'state':state,'step':step*args.edge_steps+k},args.timeout,args.edge_delay_ms)
+                            for result,n in rpc_all(children,{'state':state,'step':step*args.edge_steps+k},args.timeout,args.edge_delay_ms):
                                 replies.append(result); edge_bytes+=n
                             weight=sum(r['weight'] for r in replies)
                             state=aggregate([r['state'] for r in replies],[r['weight'] for r in replies])
@@ -88,8 +95,7 @@ def run(a):
         record(0)
         for r in range(1,a.rounds+1):
             replies=[]
-            for addr in targets:
-                result,n=rpc(addr,{'state':state,'step':r},a.timeout,a.cloud_delay_ms)
+            for result,n in rpc_all(targets,{'state':state,'step':r},a.timeout,a.cloud_delay_ms):
                 cloud+=n; edge+=result['edge_bytes']; replies.append(result)
             state=aggregate([x['state'] for x in replies],[x['weight'] for x in replies]); record(r*(a.edge_steps if a.algorithm=='hierfavg' else 1))
         path=Path(a.output); path.parent.mkdir(parents=True,exist_ok=True)
