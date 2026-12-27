@@ -3,6 +3,7 @@ import threading
 import struct
 import pytest
 import torch
+from src.core.learning import aggregate
 from src.distributed.runner import send, receive, exact, rpc_all, reassign, edge_round, is_slow
 
 def test_frame_roundtrip():
@@ -62,29 +63,84 @@ def test_reassign_balances_orphans():
     assert groups=={0:[0,3,1],2:[2,5,4]}
     with pytest.raises(RuntimeError,match='No live edges'): reassign({0:[0]},[0])
 
-def test_slow_clients_are_spread_over_edges():
-    assert [[is_slow(c,2) for c in range(e,4,2)].count(True) for e in range(2)]==[1,1]
+@pytest.mark.parametrize('clients,edges',[(4,2),(5,2),(8,2),(6,3),(8,4),(4,4),(4,1)])
+def test_slow_clients_are_spread_over_edges(clients,edges):
+    slow=[sum(is_slow(c,edges) for c in range(e,clients,edges)) for e in range(edges)]
+    assert max(slow)-min(slow)<=1
+    assert clients//2<=sum(slow)<=(clients+1)//2
 
-def fake_edge(mode,served):
-    """Edge stand-in: 'ok' answers and logs its children, 'crash' disconnects, 'hang' never answers."""
-    server=socket.create_server(('127.0.0.1',0)); held=[]
+# Unequal sample counts and distinct models, so a lost or repeated client changes the average.
+WEIGHTS=[100,1,30,7,50,12]
+MODELS=[1.,2.,4.,8.,16.,32.]
+
+def fake_edge(modes,executed):
+    """Edge stand-in that follows modes per request and repeats the last one.
+
+    Every mode logs its clients as executed: 'ok' answers, 'crash' disconnects without
+    answering and 'hang' keeps the connection open without answering.
+    """
+    server=socket.create_server(('127.0.0.1',0)); held=[]; modes=list(modes)
     def loop():
         while True:
             conn,_=server.accept(); request,_=receive(conn)
+            mode=modes.pop(0) if len(modes)>1 else modes[0]
+            ids=[c for c,_ in request['children']]; executed.extend(ids)
             if mode=='hang': held.append(conn); continue
             if mode=='ok':
-                served.extend(request['children'])
-                send(conn,{'weight':len(request['children']),'edge_bytes':0})
+                weights=[WEIGHTS[c] for c in ids]
+                state=aggregate([{'w':torch.tensor([MODELS[c]])} for c in ids],weights)
+                send(conn,{'state':state,'weight':sum(weights),'edge_bytes':0,'clients':ids})
             conn.close()
     threading.Thread(target=loop,daemon=True).start()
     return server.getsockname()
 
+def cloud_round(modes,groups,timeout=5):
+    executed=[]; edges=[fake_edge(m,executed) for m in modes]
+    call=lambda:edge_round({'step':1},groups,edges,[f'c{i}' for i in range(6)],timeout)
+    return call,executed
+
+def check_aggregate(replies,clients):
+    accepted=[c for r,_ in replies for c in r['clients']]
+    assert sorted(accepted)==sorted(clients)
+    result=aggregate([r['state'] for r,_ in replies],[r['weight'] for r,_ in replies])
+    expected=sum(WEIGHTS[c]*MODELS[c] for c in clients)/sum(WEIGHTS[c] for c in clients)
+    assert torch.allclose(result['w'],torch.tensor([expected]))
+
 @pytest.mark.parametrize('mode',['crash','hang'])
-def test_edge_failure_redoes_each_client_once(mode):
-    served=[]; edges=[fake_edge('ok',served),fake_edge(mode,served)]; groups={0:[0,2],1:[1,3]}
-    replies,recovery=edge_round({'step':1},groups,edges,['c0','c1','c2','c3'],1)
-    assert sorted(served)==['c0','c1','c2','c3']
-    assert sum(r['weight'] for r,_ in replies)==4 and recovery>0
+def test_edge_failure_with_unequal_samples(mode):
+    groups={0:[0,2],1:[1,3]}
+    call,executed=cloud_round([['ok'],[mode]],groups,timeout=1)
+    replies,stats=call()
+    check_aggregate(replies,range(4))
+    # Exactly-once aggregation, but clients 1 and 3 were executed twice.
+    assert sorted(executed)==[0,1,1,2,3,3]
     assert groups=={0:[0,2,1,3]}
-    replies,recovery=edge_round({'step':2},groups,edges,['c0','c1','c2','c3'],1)
-    assert len(replies)==1 and recovery==0
+    assert stats['recovery_seconds']>0 and stats['failed_cloud_bytes']>0
+    assert stats['detection_seconds']>=(.9 if mode=='hang' else 0)
+    replies,stats=call()
+    check_aggregate(replies,range(4))
+    assert len(replies)==1 and not any(stats.values())
+
+def test_second_edge_fails_during_recovery():
+    # Edge 0 fails at once. Edge 1 delivers clients 1 and 4, then fails while redoing client 0.
+    groups={0:[0,3],1:[1,4],2:[2,5]}
+    call,executed=cloud_round([['crash'],['ok','crash'],['ok']],groups)
+    replies,_=call()
+    check_aggregate(replies,range(6))
+    # Clients 1 and 4 move to edge 2 for later rounds but are not redone in this one.
+    assert list(groups)==[2] and sorted(groups[2])==list(range(6))
+    assert [executed.count(c) for c in range(6)]==[3,1,1,2,1,1]
+
+def test_two_edges_fail_together():
+    groups={0:[0,3],1:[1,4],2:[2,5]}
+    call,_=cloud_round([['crash'],['crash'],['ok']],groups)
+    check_aggregate(call()[0],range(6))
+
+@pytest.mark.parametrize('modes',[[['crash'],['crash'],['crash']],[['crash'],['ok','crash'],['ok','crash']]])
+def test_all_edges_fail(modes):
+    call,_=cloud_round(modes,{0:[0,3],1:[1,4],2:[2,5]})
+    with pytest.raises(RuntimeError,match='No live edges'): call()
+
+def test_wrong_clients_in_reply_are_rejected():
+    server=serve_once(lambda:{'state':{},'weight':1,'edge_bytes':0,'clients':[0,0]})
+    with pytest.raises(RuntimeError,match='unexpected clients'): edge_round({'step':1},{0:[0,1]},[server],['a','b'],5)

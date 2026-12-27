@@ -24,6 +24,7 @@ data/*
 results/*
 !results/.gitkeep
 !results/final/
+results/final/stale/
 
 # Model checkpoints
 *.pt

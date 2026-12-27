@@ -54,6 +54,10 @@ for p in files:
         df = pd.read_csv(p); df['experiment'] = p.stem; frames.append(df)
 df = pd.concat(frames, ignore_index=True).sort_values('step')
 df['Accuracy (%)'] = df.accuracy * 100
+timings = ['elapsed_seconds']
+if 'round_seconds' in df:
+    df['training_seconds'] = df.groupby('experiment').round_seconds.cumsum()
+    timings.insert(0,'training_seconds')
 for key in ('cloud_bytes','client_edge_bytes','total_bytes'):
     df[key.replace('_bytes',' (MB)')] = df[key]/1e6
 final = df.groupby('experiment',as_index=False).tail(1)
@@ -65,8 +69,8 @@ a.plotly_chart(px.line(df,x='step',y='Accuracy (%)',color='experiment',markers=T
 b.plotly_chart(px.line(df,x='step',y='loss',color='experiment',markers=True),use_container_width=True)
 st.subheader('Communication and execution')
 a,b = st.columns(2)
-a.plotly_chart(px.bar(final,x='experiment',y=['cloud (MB)','client_edge (MB)'],labels={'value':'Traffic (MB)','variable':'Link'}),use_container_width=True)
-b.plotly_chart(px.bar(final,x='experiment',y='elapsed_seconds',labels={'elapsed_seconds':'Elapsed seconds'}),use_container_width=True)
-st.caption('Network CSVs measure application frames; local algorithm CSVs estimate model payloads. Timings exclude process startup. Compare matched training budgets and measurement methods.')
+a.plotly_chart(px.bar(final,x='experiment',y=['cloud (MB)','client_edge (MB)'],labels={'value':'Successful RPC traffic (MB)','variable':'Link'}),use_container_width=True)
+b.plotly_chart(px.bar(final,x='experiment',y=timings,barmode='group',labels={'value':'Seconds','variable':'Metric'}),use_container_width=True)
+st.caption('Network CSVs measure the application frames of successful RPCs; training_seconds excludes evaluation, elapsed_seconds includes it; local algorithm CSVs estimate model payloads. Timings exclude process startup. Compare matched training budgets and measurement methods.')
 st.dataframe(final,hide_index=True,use_container_width=True)
 st.download_button('Download selected results',df.to_csv(index=False),'selected_results.csv','text/csv')
