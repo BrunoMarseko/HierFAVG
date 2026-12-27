@@ -41,7 +41,7 @@ def run(args):
                 edge_states.append(edge)
             state = aggregate(edge_states,[sum(map(len,g)) for g in groups])
             cloud_bytes += 2*size*len(groups)
-        record(r*args.edge_steps if args.algorithm=='hierfavg' else r)
+        record(r*args.local_epochs*(args.edge_steps if args.algorithm=='hierfavg' else 1))
     path = Path(args.output)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('w',newline='') as f:

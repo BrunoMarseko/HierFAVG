@@ -21,12 +21,14 @@ with st.expander("Launch a new distributed experiment"):
         k2=a.selectbox("Edge steps per cloud round", [1,2,4])
         slow=b.number_input("Slow client delay (ms)",0,1000,0,50)
         seed=c.number_input("Random seed",0,100000,42)
+        fail_round=a.number_input("Crash Edge 2 in cloud round (0 = never, HierFAVG only)",0,20,0)
         launch=st.form_submit_button("Run experiment")
     if launch:
         k2=k2 if algorithm=="hierfavg" else 1
         name=f"live_{algorithm}_{distribution}_{uuid.uuid4().hex[:8]}"
         output=root / (name+".csv")
         cmd=[sys.executable,"-u","-m","src.distributed.runner","--algorithm",algorithm,"--distribution",distribution,"--rounds",str(budget//k2),"--edge-steps",str(k2),"--slow-ms",str(slow),"--seed",str(seed),"--output",str(output)]
+        if algorithm=="hierfavg" and fail_round: cmd+=["--fail-edge","2","--fail-round",str(fail_round)]
         progress=st.progress(0); log=st.empty(); lines=[]
         with subprocess.Popen(cmd,cwd=root.parents[1],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1) as proc:
             for line in proc.stdout:

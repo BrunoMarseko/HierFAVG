@@ -23,6 +23,7 @@ data/*
 # Generated experiment results
 results/*
 !results/.gitkeep
+!results/final/
 
 # Model checkpoints
 *.pt

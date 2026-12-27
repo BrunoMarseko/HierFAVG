@@ -1,5 +1,5 @@
 """Loopback TCP RPC: one process per client and edge, cloud in parent."""
-import argparse, csv, io, multiprocessing as mp, socket, struct, time
+import argparse, csv, io, multiprocessing as mp, os, socket, struct, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import torch
@@ -44,7 +44,53 @@ def rpc_all(addresses,request,timeout,delay=0):
         return [f.result() for f in futures]
 
 
-def worker(kind,index,args,children,ready):
+def reassign(groups,failed):
+    """Remove failed edges from groups; give each orphan to the edge with fewest clients."""
+    orphans=[c for e in failed for c in groups.pop(e)]
+    if not groups: raise RuntimeError('No live edges left')
+    moves={}
+    for c in orphans:
+        moves[c]=min(groups,key=lambda e:(len(groups[e]),e))
+        groups[moves[c]].append(c)
+    return moves
+
+
+def edge_round(request,groups,edges,clients,timeout,delay=0):
+    """Run one cloud round and return (replies, recovery seconds).
+
+    groups maps each live edge to its clients and is updated when an edge fails.
+    An edge has failed if its connection breaks or it does not answer in time. Its
+    clients' work is redone from the same global model by the surviving edges, so
+    every client is counted exactly once. Errors reported by a live edge are raised.
+    """
+    work={e:list(cs) for e,cs in groups.items()}; replies=[]; detected=None
+    while work:
+        started=time.perf_counter()
+        with ThreadPoolExecutor(max_workers=len(work)) as pool:
+            futures={e:pool.submit(rpc,edges[e],{**request,'children':[clients[c] for c in cs]},timeout,delay) for e,cs in work.items()}
+        failed=[]
+        for e,f in futures.items():
+            exc=f.exception()
+            if exc is None: replies.append(f.result())
+            elif isinstance(exc,(OSError,EOFError)): failed.append(e)
+            else: raise exc
+        if not failed: break
+        if detected is None: detected=time.perf_counter()
+        moves=reassign(groups,failed); redo={}
+        for e in failed:
+            print(f'Edge {e+1} failed ({type(futures[e].exception()).__name__}); recovery starts {time.perf_counter()-started:.2f}s into the round',flush=True)
+            for c in work[e]: redo.setdefault(moves[c],[]).append(c)
+        for c,e in moves.items(): print(f'Client {c+1} moved to edge {e+1}',flush=True)
+        work=redo
+    return replies,0. if detected is None else time.perf_counter()-detected
+
+
+def is_slow(client,edges):
+    """Pick about half of the clients, spread over the edges (client i starts on edge i%edges)."""
+    return (client//edges+client%edges)%2==1
+
+
+def worker(kind,index,args,ready):
     torch.set_num_threads(1)
     if kind=='client':
         train,_=load_data(); data=partition(train,args.clients,args.distribution,args.seed,args.samples)[index]
@@ -59,16 +105,20 @@ def worker(kind,index,args,children,ready):
                     if req.get('stop'): send(conn,{'ok':True}); return
                     state=req['state']; step=req['step']; edge_bytes=0
                     if kind=='client':
-                        time.sleep(args.slow_ms/1000 if index%2 else 0)
+                        time.sleep(args.slow_ms/1000 if is_slow(index,args.edges) else 0)
                         state=train_local(state,data,args.client_device,epochs=args.local_epochs,lr=args.lr,seed=args.seed+step)
                         weight=len(data)
                     else:
                         for k in range(args.edge_steps):
                             replies=[]
-                            for result,n in rpc_all(children,{'state':state,'step':step*args.edge_steps+k},args.timeout,args.edge_delay_ms):
+                            for result,n in rpc_all(req['children'],{'state':state,'step':step*args.edge_steps+k},args.timeout,args.edge_delay_ms):
                                 replies.append(result); edge_bytes+=n
                             weight=sum(r['weight'] for r in replies)
                             state=aggregate([r['state'] for r in replies],[r['weight'] for r in replies])
+                            if index+1==args.fail_edge and step==args.fail_round:
+                                # Injected fault: the first edge step is done but its result is lost.
+                                if args.fail_mode=='crash': os._exit(1)
+                                while True: time.sleep(1)
                     send(conn,{'state':state,'weight':weight,'edge_bytes':edge_bytes})
                 except Exception as exc:
                     try: send(conn,{'error':str(exc)})
@@ -79,25 +129,29 @@ def run(a):
     torch.set_num_threads(1); seed_all(a.seed)
     _,test=load_data(); test=Subset(test,range(min(a.test_samples,len(test))))
     state=snapshot(CNN()); ctx=mp.get_context('spawn'); processes=[]; addresses=[]
-    def start(kind,i,children):
-        parent,child=ctx.Pipe(False); p=ctx.Process(target=worker,args=(kind,i,a,children,child)); p.start(); child.close(); processes.append(p)
+    def start(kind,i):
+        parent,child=ctx.Pipe(False); p=ctx.Process(target=worker,args=(kind,i,a,child)); p.start(); child.close(); processes.append(p)
         try:
             if not parent.poll(a.timeout): raise TimeoutError(f'{kind} {i} startup')
             addr=parent.recv(); addresses.append(addr); return addr
         finally: parent.close()
     try:
-        clients=[start('client',i,[]) for i in range(a.clients)]
-        targets=clients if a.algorithm=='fedavg' else [start('edge',i,clients[i::a.edges]) for i in range(a.edges)]
+        clients=[start('client',i) for i in range(a.clients)]
+        edges=[start('edge',i) for i in range(a.edges)] if a.algorithm=='hierfavg' else []
+        groups={e:list(range(e,a.clients,a.edges)) for e in range(len(edges))}
         rows=[]; cloud=edge=0; t=time.perf_counter()
-        def record(step):
-            row=dict(algorithm=a.algorithm,distribution=a.distribution,step=step,**evaluate(state,test,a.device),elapsed_seconds=time.perf_counter()-t,client_edge_bytes=edge,cloud_bytes=cloud,total_bytes=edge+cloud,measurement='tcp_application_frames')
+        def record(r,round_seconds=0.,recovery_seconds=0.):
+            step=r*a.local_epochs*(a.edge_steps if edges else 1)
+            row=dict(algorithm=a.algorithm,distribution=a.distribution,step=step,**evaluate(state,test,a.device),elapsed_seconds=time.perf_counter()-t,client_edge_bytes=edge,cloud_bytes=cloud,total_bytes=edge+cloud,measurement='tcp_application_frames',round_seconds=round_seconds,recovery_seconds=recovery_seconds,live_edges=len(groups))
             rows.append(row); print(row,flush=True)
         record(0)
         for r in range(1,a.rounds+1):
-            replies=[]
-            for result,n in rpc_all(targets,{'state':state,'step':r},a.timeout,a.cloud_delay_ms):
-                cloud+=n; edge+=result['edge_bytes']; replies.append(result)
-            state=aggregate([x['state'] for x in replies],[x['weight'] for x in replies]); record(r*(a.edge_steps if a.algorithm=='hierfavg' else 1))
+            began=time.perf_counter(); recovery=0.; request={'state':state,'step':r}
+            if edges: results,recovery=edge_round(request,groups,edges,clients,a.failure_timeout or a.timeout,a.cloud_delay_ms)
+            else: results=rpc_all(clients,request,a.timeout,a.cloud_delay_ms)
+            cloud+=sum(n for _,n in results); edge+=sum(x['edge_bytes'] for x,_ in results)
+            state=aggregate([x['state'] for x,_ in results],[x['weight'] for x,_ in results])
+            record(r,time.perf_counter()-began,recovery)
         path=Path(a.output); path.parent.mkdir(parents=True,exist_ok=True)
         with path.open('w',newline='') as f:
             w=csv.DictWriter(f,fieldnames=list(rows[0])); w.writeheader(); w.writerows(rows)
@@ -113,11 +167,13 @@ def run(a):
 
 def main():
     p=argparse.ArgumentParser(); p.add_argument('--algorithm',choices=['fedavg','hierfavg'],required=True); p.add_argument('--distribution',choices=['iid','non-iid'],default='iid')
-    for name,default in [('clients',4),('edges',2),('samples',4096),('test-samples',1000),('rounds',4),('edge-steps',2),('local-epochs',1),('seed',42)]: p.add_argument('--'+name,type=int,default=default)
-    for name,default in [('lr',.01),('timeout',120),('cloud-delay-ms',20),('edge-delay-ms',2),('slow-ms',0)]: p.add_argument('--'+name,type=float,default=default)
+    for name,default in [('clients',4),('edges',2),('samples',4096),('test-samples',1000),('rounds',4),('edge-steps',2),('local-epochs',1),('seed',42),('fail-edge',0),('fail-round',1)]: p.add_argument('--'+name,type=int,default=default)
+    for name,default in [('lr',.01),('timeout',120),('cloud-delay-ms',20),('edge-delay-ms',2),('slow-ms',0),('failure-timeout',0)]: p.add_argument('--'+name,type=float,default=default)
+    p.add_argument('--fail-mode',choices=['crash','hang'],default='crash')
     p.add_argument('--device',default='cuda' if torch.cuda.is_available() else 'cpu'); p.add_argument('--client-device',default='cpu'); p.add_argument('--output',required=True)
     a=p.parse_args()
-    if not 1<=a.edges<=a.clients or min(a.samples,a.test_samples,a.rounds,a.edge_steps,a.local_epochs)<1 or a.samples<a.clients or min(a.cloud_delay_ms,a.edge_delay_ms,a.slow_ms)<0 or min(a.lr,a.timeout)<=0: p.error('Invalid configuration')
+    if not 1<=a.edges<=a.clients or min(a.samples,a.test_samples,a.rounds,a.edge_steps,a.local_epochs)<1 or a.samples<a.clients or min(a.cloud_delay_ms,a.edge_delay_ms,a.slow_ms,a.failure_timeout,a.fail_edge)<0 or min(a.lr,a.timeout)<=0: p.error('Invalid configuration')
+    if a.fail_edge and (a.algorithm!='hierfavg' or a.fail_edge>a.edges or not 1<=a.fail_round<=a.rounds): p.error('Failure injection needs hierfavg, an existing edge (numbered from 1) and an existing round')
     run(a)
 
 if __name__=='__main__': mp.freeze_support(); main()
