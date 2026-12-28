@@ -1,0 +1,6 @@
+[server]
+# Reachable from this computer only.
+address = "localhost"
+
+[browser]
+gatherUsageStats = false

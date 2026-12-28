@@ -10,6 +10,8 @@ __pycache__/
 .pytest_cache/
 
 # Environment variables and secrets
+.auth/
+.streamlit/secrets.toml
 .env
 .env.*
 !.env.example

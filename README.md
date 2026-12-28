@@ -12,11 +12,24 @@ python -m pip install torch torchvision --index-url https://download.pytorch.org
 python -m pip install numpy pandas matplotlib streamlit plotly pytest
 python -c "from torchvision.datasets import MNIST; MNIST('data',train=True,download=True); MNIST('data',train=False,download=True)"
 python -m pytest tests -v
+python -m dashboard.auth
 python -m streamlit run dashboard/app.py
 ```
 For CPU-only machines install torch and torchvision from the CPU wheel index instead. CUDA is optional.
 
 If PowerShell refuses to run `Activate.ps1`, first run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`, which applies to the current window only.
+
+## Dashboard login and privacy
+The dashboard is a **single-user research application** and is protected by a username and password. Create the account once, and run the same command to change it or to replace a forgotten password:
+```powershell
+python -m dashboard.auth
+python -m streamlit run dashboard/app.py
+```
+- Without a valid login, the page shows no results and cannot start experiments. **Log out** is in the sidebar. Reloading the page also ends the session.
+- The username and a salted scrypt hash of the password are stored in `.auth/credentials.json`. Git ignores this folder; the password itself is never stored. Anyone who submits or copies the project should leave this folder out and create a new account.
+- After 5 failed attempts, login is blocked for up to 60 seconds. Changing the password signs out all sessions.
+- **Privacy:** the application uses only MNIST images of handwritten digits and collects no personal information. Streamlit's usage statistics are turned off.
+- **Limits:** the dashboard is reachable only from the same computer (`.streamlit/config.toml`). It uses HTTP without encryption, so do not open it to a network. The login protects the dashboard, not the command line or the files: anyone with access to the computer account can still run the programs or replace the credentials file. Messages between the cloud, edges and clients are not authenticated.
 
 ## Run a quick comparison
 ```powershell
@@ -153,7 +166,7 @@ HierFAVG did not reduce the effect of slow clients. Both methods are synchronous
 The computer became slower during the experiments: from `hierfavg_crash`, IID, seed 43 onwards, normal rounds took about 0.8 s instead of 0.6 s, including rounds before the failure. This explains most of the difference in training time between `hierfavg_crash` and `hierfavg` with IID data. Times should not be compared between IID and non-IID, and small differences between configurations are not reliable. Accuracy and traffic are not affected.
 
 ## Limitations
-**System:** the cloud is a single point of failure; a client failure stops the run; a failed edge cannot rejoin; a slow but healthy edge can be marked as failed if the timeout is too short; slow clients are balanced over the initial edges only, not after a failure. There is no formal privacy guarantee, authentication or encryption, so use only trusted local peers. Other transport errors stop the run, and the processes are then cleaned up.
+**System:** the cloud is a single point of failure; a client failure stops the run; a failed edge cannot rejoin; a slow but healthy edge can be marked as failed if the timeout is too short; slow clients are balanced over the initial edges only, not after a failure. The dashboard requires a login, but messages between nodes have no authentication or encryption, and there is no formal privacy guarantee, so use only trusted local peers. Other transport errors stop the run, and the processes are then cleaned up.
 
 **Measurement:** all processes share one computer, its CPU cores and one copy of the dataset. Network delays are artificial. Timings exclude process startup. TCP/IP headers, partly transferred frames and the traffic between a failed edge and its clients are not counted. Detection time includes normal work before the fault. The local runner in `src/algorithms` estimates payload sizes instead of measuring frames.
 

@@ -4,7 +4,12 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+project = str(Path(__file__).resolve().parents[1])
+if project not in sys.path: sys.path.insert(0, project)
+from dashboard import auth
+
 st.set_page_config(page_title='HierFAVG | Experiment Lab', layout='wide')
+auth.require_login(st)  # nothing below runs without a valid login
 st.title('HierFAVG — Distributed Learning Lab')
 st.caption('Client–edge–cloud federated learning | MNIST | Recorded and on-demand experiments')
 results = Path(__file__).resolve().parents[1] / 'results'
